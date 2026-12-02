@@ -14,6 +14,7 @@ builds the model with the channel counts read back out of the checkpoint, and
 inserts the pixel shuffle into the decode path.
 """
 
+import copy
 import math
 import os
 
@@ -171,6 +172,45 @@ def _linear_to_srgb(x: torch.Tensor) -> torch.Tensor:
     return torch.where(x <= 0.0031308, x * 12.92, 1.055 * x.pow(1.0 / 2.4) - 0.055)
 
 
+def _finish(image: torch.Tensor, upscale: int, downscale: int, filter_name: str, sigma: float, linear_light: bool) -> torch.Tensor:
+    """Raw decoder output in [-1, 1] -> the picture in [0, 1]: pixel shuffle by `upscale`,
+    then resample down by `downscale`."""
+    #   Clamp before the downscale, not after.  About 3.4% of decoder outputs land
+    #   outside [0, 1], but those are reconstruction artifacts rather than real
+    #   highlight headroom - the target image was in range to begin with - so
+    #   letting them into the average just drags neighbouring pixels off.  Measured
+    #   both orders on a real round-trip: clamping first was very slightly better
+    #   (36.235 vs 36.231 dB), so the theoretically-tidier "clamp last" is not worth
+    #   the behaviour change.  The trailing clamp stays, to catch the overshoot that
+    #   ringing kernels (bicubic, lanczos) introduce during the downscale itself.
+    image = image.add(1.0).div_(2.0).clamp_(0.0, 1.0)
+    image = _pixel_shuffle(image, upscale)
+
+    if downscale > 1 and linear_light:
+        image = _linear_to_srgb(_downscale(_srgb_to_linear(image), downscale, filter_name, sigma))
+    else:
+        image = _downscale(image, downscale, filter_name, sigma)
+
+    return image.clamp_(0.0, 1.0)
+
+
+def with_downscale(source: VAE, downscale: int, downscale_filter: str, gaussian_sigma: float = GAUSSIAN_SIGMA, linear_light: bool = False) -> VAE:
+    """A stand-in for `source` whose decode returns the picture reduced by `downscale`.
+
+    For a latent that was upscaled before decoding: the checkpoint's own VAE decodes it
+    at the larger size, and this brings the picture back to the size that was asked for.
+    The copy is shallow, so it shares the model and its patcher with `source`; only
+    `process_output()` differs, the one point every decode path funnels through.
+    `vae_utils_source` marks it, so the swap can be found and undone.
+    """
+    downscale_filter = downscale_filter if downscale_filter in DOWNSCALE_FILTERS else DEFAULT_FILTER
+
+    vae = copy.copy(source)
+    vae.vae_utils_source = source
+    vae.process_output = lambda image: _finish(image, 1, int(downscale), downscale_filter, float(gaussian_sigma), bool(linear_light))
+    return vae
+
+
 class UpscaleDecodeVAE(VAE):
     """Wraps an upscaling Wan VAE so that `decode()` hands back ordinary RGB.
 
@@ -223,23 +263,7 @@ class UpscaleDecodeVAE(VAE):
         return self.upscale_factor / max(1, self.downscale)
 
     def process_output(self, image: torch.Tensor) -> torch.Tensor:
-        #   Clamp before the downscale, not after.  About 3.4% of decoder outputs land
-        #   outside [0, 1], but those are reconstruction artifacts rather than real
-        #   highlight headroom - the target image was in range to begin with - so
-        #   letting them into the average just drags neighbouring pixels off.  Measured
-        #   both orders on a real round-trip: clamping first was very slightly better
-        #   (36.235 vs 36.231 dB), so the theoretically-tidier "clamp last" is not worth
-        #   the behaviour change.  The trailing clamp stays, to catch the overshoot that
-        #   ringing kernels (bicubic, lanczos) introduce during the downscale itself.
-        image = image.add(1.0).div_(2.0).clamp_(0.0, 1.0)
-        image = _pixel_shuffle(image, self.upscale_factor)
-
-        if self.downscale > 1 and self.linear_light:
-            image = _linear_to_srgb(_downscale(_srgb_to_linear(image), self.downscale, self.downscale_filter, self.gaussian_sigma))
-        else:
-            image = _downscale(image, self.downscale, self.downscale_filter, self.gaussian_sigma)
-
-        return image.clamp_(0.0, 1.0)
+        return _finish(image, self.upscale_factor, self.downscale, self.downscale_filter, self.gaussian_sigma, self.linear_light)
 
     #   the upscale VAE's encoder is a verbatim copy of the one it was finetuned
     #   from, but the loaded checkpoint may ship a different Wan-family encoder;
