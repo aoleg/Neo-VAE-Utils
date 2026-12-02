@@ -66,8 +66,8 @@ Open the **VAE Utils** accordion, enable it, and pick the decoder.
 | Downscale filter | `bilinear` | Resample filter, only used when downscaling. See the table below. |
 | Gaussian blur | `0.5` | Kernel width for the `gaussian` filter. Higher = smoother, less grain. |
 | Downscale in linear light | off | Resample in linear light instead of sRGB. |
-| Upscaler detail | `0.9` | Latent upscalers only. Target amount of fine detail and sharpness, 0 to 1. `0` lets the model decide. |
-| Upscaler guidance | `1` | Latent upscalers only. How strongly the detail setting is followed. `1` is off. |
+| Upscaler detail | `0.9` | Latent upscalers only, also as the Hires. fix upscaler. Target amount of fine detail and sharpness, 0 to 1. `0` lets the model decide. |
+| Upscaler guidance | `1` | Latent upscalers only, also as the Hires. fix upscaler. How strongly the detail setting is followed. `1` is off. |
 
 The decoder must match the latent space of the loaded checkpoint: the Wan VAE for Krea 2, Qwen-Image and Wan, the FLUX.2 latent upscaler for MOSS-Image and FLUX.2. A mismatch is reported in the console and the picture is decoded normally.
 
@@ -101,6 +101,18 @@ A latent upscaler is not a VAE. It is a small generative model ([Steppe](https:/
 - **The result is repeatable:** the upscaler starts from noise that is seeded with the image's seed.
 - Any other Steppe FLUX.2 upscaler file in a VAE folder (the 20M lite model, the multi step base model) is listed and works too. Only the default model is offered for download. Steppe's Wan 2.1 upscalers and its latent translators are not supported and not listed.
 - It is skipped, with a console message, when PiD is enabled: PiD takes the latent for itself.
+
+#### Latent upscaler as the Hires. fix upscaler
+
+Every latent upscaler is also listed in **Hires. fix → Upscaler** as `Latent (file name)`, for example `Latent (steppe_flux_2_200M_1step)`. Forge then runs its second sampling pass on the upscaler's latent instead of an interpolated one. This is the route for small detail that the first pass could not form, such as faces in a crowd: in the second pass the model redraws them with four times the tokens.
+
+- It works whether VAE Utils is enabled or not. Only the **Upscaler detail** and **Upscaler guidance** sliders are read. A file that is not on disk yet is downloaded when the generation reaches it.
+- Forge's own `Latent` modes do not work with FLUX.2 checkpoints: they interpolate the packed latent as it is, and the picture comes out scrambled. This entry is the latent route that does work.
+- **Upscale by 2** uses the upscaler's result as it is. Any other factor is reached from the doubled latent by plain interpolation, which costs sharpness.
+- Start with **Denoising strength** 0.5 to 0.55 and **Upscaler detail** 0. In one test picture (a crowd, 1024 to 2048 px) a strength of 0.4 left the small faces malformed and a detail of 0.9 sharpened their defects. At 0.55 with detail 0 they were redrawn as faces, and the picture was sharper than with the `None` (Lanczos) upscaler at the same strength.
+- If the upscaler cannot run (out of memory, a failed download), the latent is enlarged by plain interpolation, the console says why, and the infotext gets `vae_utils_hires: plain interpolation`.
+- With VAE Utils enabled in **Upscale** mode at the same time, the result of the hires pass is doubled once more.
+- The entries are made when the UI starts. A file added later appears after *Reload UI*.
 
 #### Choosing a downscale filter
 
@@ -200,6 +212,8 @@ The latent upscaler takes a different path, because there is nothing to replace 
 3. Forge decodes that latent with the checkpoint's own VAE as usual. For **Downscale to normal size** the VAE is replaced for this one decode by a shallow copy whose `process_output()` resamples the picture down, with the same filters as above.
 
 The network is loaded on the CPU, moved to the GPU for the pass (after asking Forge to free the memory it needs) and moved back before the decode. If it fails or runs out of memory, the latent is left alone and the picture is decoded at its normal size.
+
+As the Hires. fix upscaler the same network runs between the two sampling passes. The names are added to `shared.latent_upscale_modes`, which is where Forge's Hires. fix list comes from. Forge has no hook that sees the first pass latent before it is enlarged, so the extension wraps `sample_hr_pass` on the processing object of that one generation and hands Forge a latent that already has the target size.
 
 Which files are listed is decided from the safetensors header alone, so scanning the VAE folders loads no weights: an upscaling Wan VAE has a decoder head with 3 x scale² output channels, a latent upscaler names its latent space in the file metadata.
 

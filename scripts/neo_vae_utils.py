@@ -1,10 +1,12 @@
+import os
+
 import gradio as gr
 import torch
 
 from lib_vae_utils import catalog, latent_upscale, upscale_vae
 
 from backend import memory_management
-from modules import scripts, sd_vae
+from modules import processing, script_callbacks, scripts, sd_vae, shared
 from modules.processing import StableDiffusionProcessing, logger
 from modules.shared import state
 from modules.ui import refresh_symbol
@@ -94,6 +96,136 @@ def pixel_decoder_enabled(p: StableDiffusionProcessing) -> str | None:
     return None
 
 
+#   Hires. fix upscaler name -> file name of the latent upscaler behind it
+hires_upscalers: dict[str, str] = {}
+
+
+def hires_name(file_name: str) -> str:
+    """What a latent upscaler file is called in the Hires. fix upscaler list."""
+    return f"Latent ({os.path.splitext(file_name)[0]})"
+
+
+def register_hires_upscalers():
+    """List every latent upscaler, the missing known ones included, as a Hires. fix
+    upscaler.
+
+    Forge reads its latent upscale modes from `shared.latent_upscale_modes`, and enlarges
+    the first pass latent with the interpolation an entry names. Ours name plain
+    bilinear: `hires_upscale` hands Forge a latent that already has the target size, which
+    that interpolation leaves as it is.
+    """
+    modes = shared.latent_upscale_modes
+    for name in [name for name, mode in modes.items() if mode.get("vae_utils")]:
+        del modes[name]  # ours from before a UI reload; the file may be gone
+    hires_upscalers.clear()
+
+    for decoder in catalog.scan(sd_vae.vae_dict):
+        if decoder.kind == catalog.KIND_LATENT_UPSCALER:
+            name = hires_name(decoder.name)
+            hires_upscalers[name] = decoder.name
+            modes[name] = {"mode": "bilinear", "antialias": False, "vae_utils": True}
+
+
+script_callbacks.on_before_ui(register_hires_upscalers)
+
+
+#   what hires_upscale did with the first pass latent
+HIRES_UPSCALED = "upscaled"  # the latent upscaler ran
+HIRES_PLAIN = "plain"  # plain interpolation, done here
+HIRES_FORGE = "forge"  # left to Forge's own latent interpolation
+HIRES_NOTHING = "nothing"
+
+
+@torch.inference_mode()
+def hires_upscale(p: StableDiffusionProcessing, samples: torch.Tensor, seeds: list, hff: float, guidance: float) -> tuple[torch.Tensor | None, str]:
+    """The first pass latent enlarged to the Hires. fix size with the latent upscaler
+    that is selected there, and what was done to get it.
+
+    The upscaler doubles; any other factor is reached from the doubled latent by plain
+    interpolation. When the upscaler cannot run, the reason goes to the console and the
+    latent is enlarged by plain interpolation alone. That is done here, in the unpacked
+    layout: Forge's own "Latent" modes interpolate a packed FLUX.2 latent as it is, which
+    scrambles the picture.
+
+    returns:
+        the latent at the target size, or None to hand Forge the latent as it came
+    """
+    file_name = hires_upscalers.get(p.hr_upscaler)
+    if file_name is None or not isinstance(samples, torch.Tensor) or state.interrupted:
+        return None, HIRES_NOTHING
+
+    target = (p.hr_upscale_to_y // processing.opt_f, p.hr_upscale_to_x // processing.opt_f)
+    if samples.ndim != 4 or target == tuple(samples.shape[-2:]):
+        return None, HIRES_NOTHING
+
+    space = latent_upscale.latent_space_of(p.sd_model)
+    if space is None:
+        supported = ", ".join(label for _, label in latent_upscale.LATENT_SPACES.values())
+        logger.error(f"VAE Utils: {file_name} needs a checkpoint that works in one of these latent spaces: {supported}; using Forge's latent interpolation instead")
+        return None, HIRES_FORGE
+
+    fallback = "enlarging the latent with plain interpolation instead"
+    upscaled = None
+
+    if target[0] > samples.shape[2] or target[1] > samples.shape[3]:
+        decoder = resolve(file_name)
+        if decoder is not None and decoder.latent_space != space:
+            logger.error(f"VAE Utils: {file_name} upscales {latent_upscale.LATENT_SPACES[decoder.latent_space][1]} latents, which the loaded checkpoint does not use; {fallback}")
+        elif decoder is not None:
+            hff_value = float(hff) if hff and hff > 0 else None
+            device = memory_management.get_torch_device()
+            try:
+                upscaler = latent_upscale.get(decoder.path, device)
+                upscaled = latent_upscale.upscale(upscaler, samples, [int(seed) for seed in seeds or [0]], hff_value, guidance, device, interrupted=lambda: state.interrupted or state.skipped)
+            except Exception as e:
+                kind = "ran out of memory" if memory_management.is_oom(e) else "failed"
+                logger.error(f"VAE Utils: the latent upscaler {kind}; {fallback}\n{e}")
+            else:
+                if upscaled is None:  # interrupted
+                    return None, HIRES_NOTHING
+        else:
+            logger.error(f"VAE Utils: {fallback}")
+
+    if upscaled is None:
+        return latent_upscale.resize(samples, target, space), HIRES_PLAIN
+    if tuple(upscaled.shape[-2:]) != target:
+        upscaled = latent_upscale.resize(upscaled, target, space)
+    return upscaled, HIRES_UPSCALED
+
+
+def install_hires_upscaler(p: StableDiffusionProcessing, hff: float, guidance: float):
+    """Put the latent upscaler in front of this generation's Hires. fix pass.
+
+    No hook sees the first pass latent before Forge enlarges it, so the pass itself is
+    wrapped, on this one processing object.
+    """
+    if getattr(vars(p).get("sample_hr_pass"), "vae_utils", False):
+        del p.sample_hr_pass  # came along with a copy of another processing object
+
+    if not getattr(p, "enable_hr", False) or getattr(p, "hr_upscaler", None) not in hires_upscalers:
+        return
+
+    inner = p.sample_hr_pass
+
+    def sample_hr_pass(samples, decoded_samples, seeds, *args, **kwargs):
+        enlarged, done = hires_upscale(p, samples, seeds, hff, guidance)
+        result = inner(samples if enlarged is None else enlarged, decoded_samples, seeds, *args, **kwargs)
+
+        #   the infotext says what was done, not what was asked for
+        if done == HIRES_UPSCALED:
+            p.extra_generation_params["vae_utils_hff"] = f"{float(hff):g}" if hff and hff > 0 else 0
+            if guidance != DEFAULT_GUIDANCE:
+                p.extra_generation_params["vae_utils_guidance"] = f"{float(guidance):g}"
+        elif done == HIRES_PLAIN:
+            p.extra_generation_params["vae_utils_hires"] = "plain interpolation"
+        elif done == HIRES_FORGE:
+            p.extra_generation_params["Hires upscaler"] = shared.latent_upscale_default_mode
+        return result
+
+    sample_hr_pass.vae_utils = True
+    p.sample_hr_pass = sample_hr_pass
+
+
 class NeoVAEUtils(scripts.Script):
     sorting_priority = 15
 
@@ -144,7 +276,7 @@ class NeoVAEUtils(scripts.Script):
                     maximum=1.0,
                     step=0.05,
                     label="Upscaler detail",
-                    info="latent upscalers only: target amount of fine detail; 0 = the model decides",
+                    info="latent upscalers only, Hires. fix included: target amount of fine detail; 0 = the model decides",
                 )
                 guidance = gr.Slider(
                     value=DEFAULT_GUIDANCE,
@@ -159,6 +291,7 @@ class NeoVAEUtils(scripts.Script):
                 "**Wan 2.1 latent space** (**Krea 2**, Qwen-Image, Wan): an upscaling VAE replaces the decoder. "
                 "**FLUX.2 latent space** (**MOSS-Image**, FLUX.2): a latent upscaler doubles the latent, and the checkpoint's own VAE decodes it. "
                 "The checkpoint's own VAE still does all encoding. "
+                "A latent upscaler is also listed in *Hires. fix* → *Upscaler* as **Latent (file name)**; that works whether VAE Utils is enabled or not. "
                 "Do **not** select any of these files in *VAE / Text Encoder* — they fail to load there."
             )
 
@@ -202,6 +335,23 @@ class NeoVAEUtils(scripts.Script):
         ]
 
         return enabled, vae_name, mode, downscale_filter, gaussian_sigma, linear_light, hff, guidance
+
+    def process(
+        self,
+        p: StableDiffusionProcessing,
+        enabled: bool = False,
+        vae_name: str = NONE,
+        mode: str = MODE_NORMAL,
+        downscale_filter: str = upscale_vae.DEFAULT_FILTER,
+        gaussian_sigma: float = upscale_vae.GAUSSIAN_SIGMA,
+        linear_light: bool = False,
+        hff: float = DEFAULT_HFF,
+        guidance: float = DEFAULT_GUIDANCE,
+        *args,
+    ):
+        """A latent upscaler picked as the Hires. fix upscaler works whether or not VAE
+        Utils is enabled: it was selected there, not here."""
+        install_hires_upscaler(p, hff, guidance)
 
     @torch.inference_mode()
     def process_before_every_sampling(
@@ -361,3 +511,5 @@ class NeoVAEUtils(scripts.Script):
 
     def postprocess(self, p: StableDiffusionProcessing, processed, *args):
         restore(p.sd_model)
+        if getattr(vars(p).get("sample_hr_pass"), "vae_utils", False):
+            del p.sample_hr_pass  # it holds the processing object

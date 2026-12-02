@@ -16,6 +16,7 @@ import torch
 from backend import memory_management
 
 from .steppe import SteppeUpscaler, UpscaleSettings, load_upscaler_file
+from .steppe.latent_spaces import get_latent_space
 
 #   Steppe latent space -> (name of Forge's latent format class, what to call it)
 LATENT_SPACES = {
@@ -37,6 +38,31 @@ def latent_format_name(sd_model) -> str | None:
     if latent_format is None:
         return None
     return getattr(latent_format, "__name__", None) or type(latent_format).__name__
+
+
+def latent_space_of(sd_model) -> str | None:
+    """The Steppe latent space the loaded checkpoint works in, if it is a supported one."""
+    name = latent_format_name(sd_model)
+    return next((space for space, (expected, _) in LATENT_SPACES.items() if expected == name), None)
+
+
+def resize(latents: torch.Tensor, size: tuple[int, int], latent_space: str) -> torch.Tensor:
+    """Resample latents with plain bilinear interpolation, antialiased when shrinking.
+
+    FLUX.2 latents are handed over 2x2 packed: neighbouring cells of one channel sit in
+    four different channels, so interpolating them as they are scrambles the picture.
+    They are unpacked first. The normalization is per packed channel, but the four
+    positions of a channel differ by about 2 % at most, which is left as it is.
+
+    args:
+        latents: [B, C, H, W] as the sampler returned them
+        size: (height, width) of the result, in cells of `latents`
+    """
+    space = get_latent_space(latent_space)
+    patch = space.patch_size
+    unpacked = space.unpack(latents.float().unsqueeze(2)).squeeze(2)
+    resized = torch.nn.functional.interpolate(unpacked, size=(size[0] * patch, size[1] * patch), mode="bilinear", antialias=True)
+    return space.pack(resized.unsqueeze(2)).squeeze(2).to(latents.dtype)
 
 
 def get(path: os.PathLike, device: torch.device) -> SteppeUpscaler:
