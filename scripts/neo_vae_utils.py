@@ -155,7 +155,7 @@ def hires_upscale(p: StableDiffusionProcessing, samples: torch.Tensor, seeds: li
         return None, HIRES_NOTHING
 
     target = (p.hr_upscale_to_y // processing.opt_f, p.hr_upscale_to_x // processing.opt_f)
-    if samples.ndim != 4 or target == tuple(samples.shape[-2:]):
+    if samples.ndim not in (4, 5) or target == tuple(samples.shape[-2:]):
         return None, HIRES_NOTHING
 
     space = latent_upscale.latent_space_of(p.sd_model)
@@ -167,7 +167,7 @@ def hires_upscale(p: StableDiffusionProcessing, samples: torch.Tensor, seeds: li
     fallback = "enlarging the latent with plain interpolation instead"
     upscaled = None
 
-    if target[0] > samples.shape[2] or target[1] > samples.shape[3]:
+    if target[0] > samples.shape[-2] or target[1] > samples.shape[-1]:
         decoder = resolve(file_name)
         if decoder is not None and decoder.latent_space != space:
             logger.error(f"VAE Utils: {file_name} upscales {latent_upscale.LATENT_SPACES[decoder.latent_space][1]} latents, which the loaded checkpoint does not use; {fallback}")
@@ -176,7 +176,16 @@ def hires_upscale(p: StableDiffusionProcessing, samples: torch.Tensor, seeds: li
             device = memory_management.get_torch_device()
             try:
                 upscaler = latent_upscale.get(decoder.path, device)
-                upscaled = latent_upscale.upscale(upscaler, samples, [int(seed) for seed in seeds or [0]], hff_value, guidance, device, interrupted=lambda: state.interrupted or state.skipped)
+                upscaled = latent_upscale.upscale(
+                    upscaler,
+                    samples,
+                    [int(seed) for seed in seeds or [0]],
+                    hff_value,
+                    guidance,
+                    device,
+                    interrupted=lambda: state.interrupted or state.skipped,
+                    latent_format=p.sd_model.model_config.latent_format,
+                )
             except Exception as e:
                 kind = "ran out of memory" if memory_management.is_oom(e) else "failed"
                 logger.error(f"VAE Utils: the latent upscaler {kind}; {fallback}\n{e}")
@@ -288,8 +297,10 @@ class NeoVAEUtils(scripts.Script):
                 )
 
             gr.Markdown(
-                "**Wan 2.1 latent space** (**Krea 2**, Qwen-Image, Wan): an upscaling VAE replaces the decoder. "
-                "**FLUX.2 latent space** (**MOSS-Image**, FLUX.2): a latent upscaler doubles the latent, and the checkpoint's own VAE decodes it. "
+                "**Wan 2.1 latent space** (**Krea 2**, Qwen-Image, Wan): an upscaling VAE replaces the decoder, "
+                "or a Wan 2.1 latent upscaler doubles the latent. "
+                "**FLUX.2 latent space** (**MOSS-Image**, FLUX.2): a FLUX.2 latent upscaler doubles the latent. "
+                "After a latent upscaler, the checkpoint's own VAE decodes at the larger size. "
                 "The checkpoint's own VAE still does all encoding. "
                 "A latent upscaler is also listed in *Hires. fix* → *Upscaler* as **Latent (file name)**; that works whether VAE Utils is enabled or not. "
                 "Do **not** select any of these files in *VAE / Text Encoder* — they fail to load there."
@@ -461,8 +472,8 @@ class NeoVAEUtils(scripts.Script):
         if (other := pixel_decoder_enabled(p)) is not None:
             logger.warning(f"VAE Utils: {other} is enabled and decodes the latent itself; skipping the latent upscaler")
             return
-        if samples.ndim != 4 or samples.shape[1] != channels:
-            logger.error(f"VAE Utils: expected a latent of [batch, {channels}, height, width], got {tuple(samples.shape)}; skipping the latent upscaler")
+        if samples.ndim not in (4, 5) or samples.shape[1] != channels:
+            logger.error(f"VAE Utils: expected a latent of [batch, {channels}, (frames,) height, width], got {tuple(samples.shape)}; skipping the latent upscaler")
             return
 
         hff_value = float(hff) if hff and hff > 0 else None
@@ -471,7 +482,16 @@ class NeoVAEUtils(scripts.Script):
 
         try:
             upscaler = latent_upscale.get(decoder.path, device)
-            upscaled = latent_upscale.upscale(upscaler, samples, seeds, hff_value, guidance, device, interrupted=lambda: state.interrupted or state.skipped)
+            upscaled = latent_upscale.upscale(
+                upscaler,
+                samples,
+                seeds,
+                hff_value,
+                guidance,
+                device,
+                interrupted=lambda: state.interrupted or state.skipped,
+                latent_format=p.sd_model.model_config.latent_format,
+            )
         except Exception as e:
             kind = "ran out of memory" if memory_management.is_oom(e) else "failed"
             logger.error(f"VAE Utils: the latent upscaler {kind}; decoding at the normal size\n{e}")

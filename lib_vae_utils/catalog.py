@@ -23,7 +23,7 @@ KIND_WAN_VAE = "wan_vae"
 KIND_LATENT_UPSCALER = "latent_upscaler"
 
 #   latent spaces of the latent upscalers this extension can run
-LATENT_UPSCALER_SPACES = ("flux_2",)
+LATENT_UPSCALER_SPACES = ("flux_2", "wan_2_1")
 
 #   the latent upscalers this extension runs all double the size
 LATENT_UPSCALER_SCALE = 2
@@ -65,6 +65,15 @@ DOWNLOADS: tuple[Download, ...] = (
         sha256="66adb14dab1db5115f3db3d9ee439ca528d630c92734ecc6542c8284b48a092a",
         kind=KIND_LATENT_UPSCALER,
         latent_space="flux_2",
+        scale=2,
+    ),
+    Download(
+        name="steppe_wan_2_1_200M_1step.safetensors",
+        repository="TensorForger/Steppe-Wan2.1",
+        size=444828864,
+        sha256="ee61db8a6b754d690bdbd0deac31633beb1e0b2c46e14779133ba5f9230c0ce0",
+        kind=KIND_LATENT_UPSCALER,
+        latent_space="wan_2_1",
         scale=2,
     ),
 )
